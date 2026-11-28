@@ -32,3 +32,6 @@ Thumbs.db
 
 # CodeQL artifacts
 _codeql_detected_source_root
+
+/.mqtt_config.h.pre-mqtt-rotation-*
+/.playwright-mcp/
