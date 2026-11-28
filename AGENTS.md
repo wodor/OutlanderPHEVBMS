@@ -14,9 +14,8 @@ This is the standalone Outlander PHEV CMU monitor for the LilyGO T-2Can board
 - **Two CAN interfaces:**
   - **CAN-A:** External MCP2515 controller via SPI
   - **CAN-B:** ESP32's built-in TWAI controller
-- Both buses are implemented. The 16 October live settings select 10 CMUs
-  across Bus A (`0x090`) and Bus B (`0x3DB`); the API also observed one
-  unselected module. Loss-of-either-bus behavior remains to be physically
+- Both buses are implemented. The 28 November commissioning readback had 13 selected CMUs
+  across Bus A (`0x2D4`) and Bus B (`0x3DB`). Check the live masks before interpreting telemetry. Loss-of-either-bus behavior remains to be physically
   verified.
 - **USB:** Native USB CDC for serial communication
 - **Serial port:** `/dev/cu.usbmodem2101` (may vary)
@@ -49,7 +48,7 @@ Built-in TWAI (CAN-B):
 - Standard CAN (11-bit IDs)
 
 ### Message IDs
-The battery pack has 10 CMUs (Cell Monitoring Units). Each CMU sends 3 message types:
+CMU addresses can repeat across buses. Each selected CMU sends three measurement message types:
 
 | CMU | Status (temps) | Voltages 1-4 | Voltages 5-8 |
 |-----|----------------|--------------|--------------|
@@ -238,7 +237,7 @@ descriptions were stale; use the complete-data fail-low contract below.
   breaker chain; retain that separate commissioning boundary.
 - Temperature and communication faults cannot be overridden.
 - The supervised override can suppress only the emergency voltage trip and requires fresh CMU data plus safe temperature.
-- The current highest-cell SOC/design reference is 4.20 V (336 V for 80 cells),
+- The current highest-cell SOC/design reference is 4.20 V (436.8 V for the 104-cell pack),
   with a 3.20 V minimum. Normal charge taper stops earlier; GPIO15 still trips
   at >=4200 mV. The gauge must not show 100% below a live highest cell of
   4200 mV. It is diagnostic voltage telemetry; FoxGW's calibrated energy

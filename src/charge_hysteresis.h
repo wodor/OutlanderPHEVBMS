@@ -24,6 +24,7 @@ using Save = bool (*)(const Record&, void*);
 class Hysteresis {
 public:
     static constexpr uint32_t OFF_MS = 300000, DWELL_MS = 60000;
+    static constexpr int HOLD_RELEASE_MV = 20, TAIL_RELEASE_MV = 40;
     void restore(const Record* r, bool corrupt, uint32_t now) {
         *this = Hysteresis();
         storage_error_ = corrupt || (r && !valid(*r));
@@ -31,7 +32,8 @@ public:
         last_ms_ = now;
     }
     void update(uint32_t now, int max_mv, int stop_mv, bool healthy,
-                uint32_t fingerprint, Save save, void* context, bool voltage_fresh = false) {
+                uint32_t fingerprint, Save save, void* context, bool voltage_fresh = false,
+                bool clear_top_tail = false) {
         const uint32_t elapsed = now - last_ms_;
         last_ms_ = now;
         if (mode_ == Mode::TOP_HOLD) age_ = saturate(age_, elapsed);
@@ -53,15 +55,16 @@ public:
             return;
         }
         if (!healthy) { dwell_ = false; return; }
-        const int threshold = stop_mv - (mode_ == Mode::TOP_HOLD ? 20 : 40);
+        if (clear_top_tail && mode_ == Mode::TOP_TAIL) {
+            release(Mode::NORMAL, save, context);
+            return;
+        }
+        const int threshold = stop_mv - (mode_ == Mode::TOP_HOLD ? HOLD_RELEASE_MV : TAIL_RELEASE_MV);
         if (mode_ == Mode::NORMAL || max_mv > threshold) { dwell_ = false; return; }
         if (!dwell_) { dwell_ = true; dwell_start_ = now; }
         if (uint32_t(now - dwell_start_) < DWELL_MS ||
             (mode_ == Mode::TOP_HOLD && age_ < OFF_MS)) return;
-        const Mode previous = mode_;
-        mode_ = previous == Mode::TOP_HOLD ? Mode::TOP_TAIL : Mode::NORMAL;
-        if (!persist(save, context)) { mode_ = previous; return; }
-        event_ = peak_ = age_ = 0; dwell_ = false;
+        release(mode_ == Mode::TOP_HOLD ? Mode::TOP_TAIL : Mode::NORMAL, save, context);
     }
     int limit(int curve_da, int reduced_da) const {
         if (storage_error_ || mode_ == Mode::TOP_HOLD) return 0;
@@ -81,6 +84,12 @@ public:
         return m == Mode::TOP_HOLD ? "TOP_HOLD" : m == Mode::TOP_TAIL ? "TOP_TAIL" : "NORMAL";
     }
 private:
+    void release(Mode mode, Save save, void* context) {
+        const Mode previous = mode_;
+        mode_ = mode;
+        if (!persist(save, context)) { mode_ = previous; return; }
+        event_ = peak_ = age_ = 0; dwell_ = false;
+    }
     static uint32_t saturate(uint32_t a, uint32_t b) { return b > UINT32_MAX - a ? UINT32_MAX : a + b; }
     bool persist(Save save, void* context) {
         Record r; r.mode = static_cast<uint32_t>(mode_); r.fingerprint = fingerprint_; r.checksum = checksum(r);

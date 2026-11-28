@@ -77,6 +77,8 @@ void test_hysteresis_boundaries_and_tail();
 void test_hysteresis_health_config_and_wrap();
 void test_hysteresis_persistence_and_failures();
 void test_hysteresis_chatter_replay();
+void test_hysteresis_manual_tail_release();
+void test_hysteresis_manual_tail_request_lifetime();
 void test_hysteresis_runtime_snapshot_and_restore();
 
 void setUp(void) {
@@ -102,6 +104,8 @@ int main(int argc, char **argv) {
     RUN_TEST(test_hysteresis_health_config_and_wrap);
     RUN_TEST(test_hysteresis_persistence_and_failures);
     RUN_TEST(test_hysteresis_chatter_replay);
+    RUN_TEST(test_hysteresis_manual_tail_release);
+    RUN_TEST(test_hysteresis_manual_tail_request_lifetime);
     RUN_TEST(test_hysteresis_runtime_snapshot_and_restore);
 
     // BMS Data tests

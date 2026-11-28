@@ -7,6 +7,7 @@
  *   GET  /api/module/N  - Single module data (N = 1-20)
  *   GET  /api/summary   - Pack summary and safety state
  *   POST /api/balancing - Toggle balancing on/off
+ *   POST /api/charge-hysteresis/clear-tail - Request a one-shot TOP_TAIL clear
  *   POST /api/command   - Execute any serial command via the web UI/API
  *   POST /api/reboot    - Acknowledge, then reboot the device
  *   GET  /              - HTML dashboard
@@ -210,7 +211,9 @@ static String buildSummaryJson() {
     json += "\"chargeCurrentLimitA\":" + String(currentLimits.chargeDa / 10.0f, 1) + ",";
     json += "\"dischargeCurrentLimitA\":" + String(currentLimits.dischargeDa / 10.0f, 1) + ",";
     json += "\"chargeHysteresis\":{\"mode\":\"" + String(charge::Hysteresis::name(taperSnapshot.mode)) + "\",";
-    json += "\"resumeMv\":" + String(taperSnapshot.stopMv - 20) + ",";
+    json += "\"resumeMv\":" + String(taperSnapshot.stopMv - charge::Hysteresis::HOLD_RELEASE_MV) + ",";
+    json += "\"tailReleaseMv\":" + String(taperSnapshot.stopMv - charge::Hysteresis::TAIL_RELEASE_MV) + ",";
+    json += "\"canClearTopTail\":" + String(taperSnapshot.canClearTopTail() ? "true" : "false") + ",";
     json += "\"offRemainingMs\":" + String(taperSnapshot.offRemainingMs) + ",";
     json += "\"releaseDwellMs\":" + String(taperSnapshot.dwellMs) + ",";
     json += "\"reason\":" + String(taperSnapshot.reason) + ",";
@@ -381,6 +384,7 @@ static const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
         .metric-value { color:var(--good); font-size:1.35rem; font-weight:750; line-height:1.1; }
         .metric-label { margin-top:3px; color:var(--muted); font-size:.72rem; }
         .metric-note { margin-top:3px; color:#738198; font-size:.65rem; }
+        .metric button { margin-top:6px; }
         .safety { border-color:#29563c; }
         .safety .metric-value { font-size:1.15rem; }
         .spread-row { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
@@ -456,7 +460,12 @@ static const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
             <div class="metric"><div class="metric-value" id="packVoltage">--</div><div class="metric-label">Pack Voltage (V)</div></div>
             <div class="metric"><div class="metric-value" id="modulesOnline">--</div><div class="metric-label">Modules Online</div><div class="metric-note" id="designVoltage">Design --</div></div>
             <div class="metric"><div class="metric-value" id="chargeLimit">--</div><div class="metric-label">Charge Limit (A)</div></div>
-            <div class="metric"><div class="metric-value" id="chargeHysteresis">--</div><div class="metric-label" id="chargeRelease">Charge hysteresis</div></div>
+            <div class="metric">
+                <div class="metric-value" id="chargeHysteresis">--</div>
+                <div class="metric-label" id="chargeRelease">Charge hysteresis</div>
+                <button type="button" id="clearTopTailBtn" class="recovery" onclick="clearTopTail()" hidden disabled>Clear TOP_TAIL</button>
+                <div class="metric-label" id="clearTopTailStatus" role="status"></div>
+            </div>
             <div class="metric"><div class="metric-value" id="dischargeLimit">--</div><div class="metric-label">Discharge Limit (A)</div></div>
         </div>
     </section>
@@ -553,6 +562,8 @@ static const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
         let expectedMaskB = 0;
         let rebooting = false;
         let supervisedOverrideActive = false;
+        let clearingTopTail = false;
+        let clearTopTailTimer = null;
         const busOpenState = { A: null, B: null };
 
         function setBusOpen(bus, isOpen) {
@@ -590,7 +601,21 @@ static const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
             document.getElementById('chargeLimit').textContent = hasData ? summary.chargeCurrentLimitA.toFixed(1) : na;
             const hysteresis = summary.chargeHysteresis || {};
             document.getElementById('chargeHysteresis').textContent = hysteresis.storageError ? 'STORAGE ERROR' : (hysteresis.mode || na);
-            document.getElementById('chargeRelease').textContent = `Resume <= ${hysteresis.resumeMv} mV; off ${Math.ceil((hysteresis.offRemainingMs || 0)/1000)}s; dwell ${Math.floor((hysteresis.releaseDwellMs || 0)/1000)}/60s; reason ${hysteresis.reason}`;
+            const inTopTail = hysteresis.mode === 'TOP_TAIL';
+            const dwell = Math.floor((hysteresis.releaseDwellMs || 0) / 1000);
+            const off = Math.ceil((hysteresis.offRemainingMs || 0) / 1000);
+            document.getElementById('chargeRelease').textContent = inTopTail
+                ? `Auto-clear at ≤ ${hysteresis.tailReleaseMv} mV · Dwell ${dwell}/60s`
+                : hysteresis.mode === 'TOP_HOLD'
+                    ? `Resume at ≤ ${hysteresis.resumeMv} mV · Off ${off}s · Dwell ${dwell}/60s`
+                    : 'Charge hysteresis';
+            if (clearTopTailTimer !== null) {
+                if (hysteresis.storageError) finishClearTopTail('BMS could not save the change.', true);
+                else if (hysteresis.mode === 'NORMAL') finishClearTopTail('TOP_TAIL cleared.');
+            }
+            const clearBtn = document.getElementById('clearTopTailBtn');
+            clearBtn.hidden = !inTopTail;
+            clearBtn.disabled = clearingTopTail || !hysteresis.canClearTopTail;
             document.getElementById('dischargeLimit').textContent = hasData ? summary.dischargeCurrentLimitA.toFixed(1) : na;
             document.getElementById('designVoltage').textContent =
                 `Design ${summary.minDesignVoltage.toFixed(1)}–${summary.maxDesignVoltage.toFixed(1)} V`;
@@ -763,13 +788,47 @@ static const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
                     fetch('/api/summary')
                 ]);
                 if (!bmsRes.ok) throw new Error('HTTP ' + bmsRes.status);
+                if (!summaryRes.ok) throw new Error('HTTP ' + summaryRes.status);
                 const data = await bmsRes.json();
                 const summary = await summaryRes.json();
                 updateDashboard(data, summary);
             } catch (err) {
+                document.getElementById('clearTopTailBtn').disabled = true;
                 document.getElementById('status').textContent = 'Error: ' + err.message;
                 document.getElementById('status').className = 'status error';
             }
+        }
+
+        function finishClearTopTail(message, error = false) {
+            clearTimeout(clearTopTailTimer);
+            clearTopTailTimer = null;
+            clearingTopTail = false;
+            const status = document.getElementById('clearTopTailStatus');
+            status.textContent = message;
+            status.classList.toggle('error', error);
+        }
+
+        async function clearTopTail() {
+            const button = document.getElementById('clearTopTailBtn');
+            if (button.disabled || !window.confirm('Restore the normal charge taper? The charge current limit may increase.')) return;
+            clearingTopTail = true;
+            button.disabled = true;
+            const status = document.getElementById('clearTopTailStatus');
+            status.textContent = 'Clearing TOP_TAIL…';
+            status.classList.remove('error');
+            try {
+                const response = await fetch('/api/charge-hysteresis/clear-tail', {
+                    method: 'POST', headers: { 'X-BMS-Action': 'clear-top-tail' }
+                });
+                if (!response.ok) {
+                    const payload = await response.json();
+                    throw new Error(payload.error || ('HTTP ' + response.status));
+                }
+                clearTopTailTimer = setTimeout(() => finishClearTopTail('Clear was not confirmed by the BMS.', true), 3000);
+            } catch (err) {
+                finishClearTopTail(err.message, true);
+            }
+            fetchData();
         }
 
         async function toggleBalancing() {
@@ -929,6 +988,21 @@ static void handleApiModuleN(AsyncWebServerRequest* request, int moduleNum) {
 static void handleApiSummary(AsyncWebServerRequest* request) {
     String json = buildSummaryJson();
     request->send(200, "application/json", json);
+}
+
+static void handleApiClearTopTail(AsyncWebServerRequest* request) {
+    // Require a header that a cross-origin HTML form cannot send.
+    const AsyncWebHeader* action = request->getHeader("X-BMS-Action");
+    if (!action || action->value() != "clear-top-tail") {
+        request->send(400, "application/json", "{\"error\":\"Missing TOP_TAIL clear header\"}");
+        return;
+    }
+    if (!currentTaperRequestClearTopTail()) {
+        request->send(409, "application/json",
+                      "{\"error\":\"Clear unavailable. Requires healthy TOP_TAIL below the charge stop.\"}");
+        return;
+    }
+    request->send(202, "application/json", "{\"status\":\"queued\"}");
 }
 
 static void handleApiBalancing(AsyncWebServerRequest* request) {
@@ -1140,6 +1214,7 @@ void webServerInit() {
     s_server.on("/api/module/20", HTTP_GET, [](AsyncWebServerRequest* r) { handleApiModuleN(r, 20); });
 
     s_server.on("/api/summary", HTTP_GET, handleApiSummary);
+    s_server.on("/api/charge-hysteresis/clear-tail", HTTP_POST, handleApiClearTopTail);
     s_server.on("/api/balancing", HTTP_POST, handleApiBalancing);
     s_server.on("/api/command", HTTP_POST, handleApiCommand);
     s_server.on("/api/help", HTTP_GET, [](AsyncWebServerRequest* request) {

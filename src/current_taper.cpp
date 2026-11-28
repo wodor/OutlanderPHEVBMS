@@ -9,6 +9,9 @@
 namespace {
 charge::Hysteresis s_hysteresis;
 TaperSnapshot s_snapshot;
+constexpr uint32_t SNAPSHOT_MAX_AGE_MS = 1000, CLEAR_REQUEST_MAX_AGE_MS = 1000;
+bool s_clearTopTailPending = false;
+uint32_t s_clearTopTailRequestedMs = 0;
 #ifndef UNIT_TEST
 portMUX_TYPE s_taperMutex = portMUX_INITIALIZER_UNLOCKED;
 struct Lock { Lock() { portENTER_CRITICAL(&s_taperMutex); } ~Lock() { portEXIT_CRITICAL(&s_taperMutex); } };
@@ -102,6 +105,7 @@ CurrentLimits currentTaperCalculate() {
 BmsSettings currentTaperSettingsSnapshot() { Lock lock; (void)lock; return g_bmsSettings; }
 void currentTaperApplySettings(const BmsSettings& settings) {
     Lock lock; (void)lock; g_bmsSettings = settings;
+    s_clearTopTailPending = false;
     s_snapshot.limits = {0, 0}; s_snapshot.healthy = false; s_snapshot.reason = 4;
     s_snapshot.event = s_snapshot.peakMv = s_snapshot.ageMs = 0;
 }
@@ -116,11 +120,30 @@ void currentTaperInit() {
     if (opened) prefs.end();
     s_hysteresis.restore(valid ? &record : nullptr, !opened || (present && !valid), millis());
     Lock lock; (void)lock; s_snapshot = TaperSnapshot();
+    s_clearTopTailPending = false;
+}
+
+bool currentTaperRequestClearTopTail() {
+    Lock lock; (void)lock;
+    const uint32_t now = millis();
+    if (s_clearTopTailPending || uint32_t(now - s_snapshot.updatedMs) > SNAPSHOT_MAX_AGE_MS ||
+        !s_snapshot.canClearTopTail()) return false;
+    s_clearTopTailRequestedMs = now;
+    s_clearTopTailPending = true;
+    return true;
 }
 
 void currentTaperTick() {
-    const uint32_t now = millis();
-    const BmsSettings settings = currentTaperSettingsSnapshot();
+    uint32_t now;
+    BmsSettings settings;
+    bool clearTopTail;
+    {
+        Lock lock; (void)lock;
+        now = millis();
+        settings = g_bmsSettings;
+        clearTopTail = s_clearTopTailPending && uint32_t(now - s_clearTopTailRequestedMs) <= CLEAR_REQUEST_MAX_AGE_MS;
+        s_clearTopTailPending = false;
+    }
     const bool complete = g_bmsState.selectedCmusHaveCompleteFreshData(now);
     const bool valid = currentTaperSettingsValid(settings);
     const bool supervised = protectionSupervisedOverrideActive();
@@ -135,7 +158,7 @@ void currentTaperTick() {
     next.fullMv = settings.chargeFullVoltageMv; next.reducedMv = settings.chargeReducedVoltageMv;
     next.stopMv = settings.chargeStopVoltageMv; next.updatedMs = now;
     s_hysteresis.update(now, next.maxMv, next.stopMv, healthy, fingerprint(settings),
-                        saveHysteresis, nullptr, complete && valid);
+                        saveHysteresis, nullptr, complete && valid, clearTopTail);
     // Preserve the existing supervised voltage-recovery path. It can never
     // release hysteresis or qualify full, but otherwise permitted discharge
     // must not be suppressed by a charge-only hold (or recovery override).
@@ -167,7 +190,7 @@ TaperSnapshot currentTaperSnapshot() {
     Lock lock; (void)lock;
     TaperSnapshot result = s_snapshot;
     // A stalled owner must not advertise an indefinitely valid cached permit.
-    if (uint32_t(millis() - result.updatedMs) > 1000) {
+    if (uint32_t(millis() - result.updatedMs) > SNAPSHOT_MAX_AGE_MS) {
         result.limits = {0, 0}; result.healthy = false; result.reason = 4;
         result.event = result.peakMv = result.ageMs = 0;
     }

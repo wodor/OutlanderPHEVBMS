@@ -16,10 +16,13 @@ struct TaperSnapshot {
     unsigned reason = 4;
     charge::Mode mode = charge::Mode::NORMAL;
     uint32_t event = 0, peakMv = 0, ageMs = 0, offRemainingMs = 0, dwellMs = 0, updatedMs = 0;
+
+    bool canClearTopTail() const { return mode == charge::Mode::TOP_TAIL && healthy && maxMv < stopMv; }
 };
 void currentTaperInit();
 void currentTaperTick();  // main-loop owner only
 TaperSnapshot currentTaperSnapshot();  // coherent read-only copy
+bool currentTaperRequestClearTopTail();  // queue a one-shot request for the main loop
 BmsSettings currentTaperSettingsSnapshot();
 void currentTaperApplySettings(const BmsSettings& settings);
 

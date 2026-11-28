@@ -91,7 +91,89 @@ void test_hysteresis_chatter_replay() {
     TEST_ASSERT_EQUAL_INT(0,h.limit(25,10));
 }
 
+void test_hysteresis_manual_tail_release() {
+    Store s;
+    charge::Hysteresis h;
+    h.restore(nullptr, false, 0);
+    tick(h, s, 0, 4140);
+    h.update(1000, 4120, 4140, true, 42, save, &s, true, true);
+    TEST_ASSERT_TRUE(h.mode() == charge::Mode::TOP_HOLD);
+    period(h, s, 2000, 300000, 4120);
+    TEST_ASSERT_TRUE(h.mode() == charge::Mode::TOP_TAIL);
+
+    h.update(300001, 4120, 4140, false, 42, save, &s, false, true);
+    TEST_ASSERT_TRUE(h.mode() == charge::Mode::TOP_TAIL);
+    TEST_ASSERT_EQUAL_INT(2, s.writes);
+
+    h.update(300002, 4140, 4140, true, 42, save, &s, true, true);
+    TEST_ASSERT_TRUE(h.mode() == charge::Mode::TOP_HOLD);
+    TEST_ASSERT_EQUAL_INT(0, h.limit(25, 10));
+    period(h, s, 301000, 601000, 4120);
+
+    h.update(601001, 4120, 4140, true, 42, save, &s, true, true);
+    TEST_ASSERT_TRUE(h.mode() == charge::Mode::NORMAL);
+    TEST_ASSERT_EQUAL_INT(25, h.limit(25, 10));
+    TEST_ASSERT_EQUAL_UINT32(0, h.event());
+    h.restore(&s.record, false, 0);
+    TEST_ASSERT_TRUE(h.mode() == charge::Mode::NORMAL);
+
+    tick(h, s, 0, 4140);
+    period(h, s, 1000, 300000, 4120);
+    s.fail = true;
+    h.update(300001, 4120, 4140, true, 42, save, &s, true, true);
+    TEST_ASSERT_TRUE(h.mode() == charge::Mode::TOP_TAIL);
+    TEST_ASSERT_TRUE(h.storage_error());
+    TEST_ASSERT_EQUAL_INT(0, h.limit(25, 10));
+}
+
 extern unsigned long g_mockMillis;
+
+void test_hysteresis_manual_tail_request_lifetime() {
+    BmsSettings settings = currentTaperSettingsSnapshot();
+    settings.expectedCmusA = 1;
+    settings.expectedCmusB = 0;
+    currentTaperApplySettings(settings);
+    auto& cmu = g_bmsState.modules[0];
+    for (int i = 0; i < TEMPS_PER_MODULE; ++i) cmu.temperatures[i] = 25000;
+    const auto sample = [&](unsigned long elapsed, int voltageMv) {
+        g_mockMillis += elapsed;
+        for (int i = 0; i < CELLS_PER_MODULE; ++i) cmu.voltages[i] = voltageMv;
+        cmu.recordRequiredFrame(MSG_TYPE_STATUS, g_mockMillis);
+        cmu.recordRequiredFrame(MSG_TYPE_VOLTS_1, g_mockMillis);
+        cmu.recordRequiredFrame(MSG_TYPE_VOLTS_2, g_mockMillis);
+        protectionCheck();
+        currentTaperTick();
+    };
+
+    sample(100, 4100);
+    TEST_ASSERT_FALSE(currentTaperRequestClearTopTail());
+    for (int second = 0; second < 300; ++second) sample(1000, 4080);
+    TEST_ASSERT_TRUE(currentTaperSnapshot().canClearTopTail());
+    TEST_ASSERT_TRUE(currentTaperRequestClearTopTail());
+    TEST_ASSERT_FALSE(currentTaperRequestClearTopTail());
+    sample(1001, 4070); // The queued action expires even with healthy data on recovery.
+    TEST_ASSERT_TRUE(currentTaperSnapshot().canClearTopTail());
+
+    TEST_ASSERT_TRUE(currentTaperRequestClearTopTail());
+    ++settings.chargeFullCurrentDa;
+    currentTaperApplySettings(settings);
+    sample(1, 4070);
+    TEST_ASSERT_TRUE(currentTaperSnapshot().canClearTopTail());
+
+    TEST_ASSERT_TRUE(currentTaperRequestClearTopTail());
+    g_bmsState.debugMode = true;
+    sample(1, 4070);
+    TEST_ASSERT_FALSE(currentTaperSnapshot().canClearTopTail());
+    g_bmsState.debugMode = false;
+    sample(1, 4070);
+    TEST_ASSERT_TRUE(currentTaperSnapshot().canClearTopTail());
+
+    TEST_ASSERT_TRUE(currentTaperRequestClearTopTail());
+    sample(1, 4070);
+    TEST_ASSERT_TRUE(currentTaperSnapshot().mode == charge::Mode::NORMAL);
+    TEST_ASSERT_FALSE(currentTaperRequestClearTopTail());
+}
+
 void test_hysteresis_runtime_snapshot_and_restore() {
     g_bmsSettings.expectedCmusA=1; g_bmsSettings.expectedCmusB=0;
     g_bmsSettings.chargeStopVoltageMv=4140; g_bmsSettings.chargeReducedVoltageMv=4130;

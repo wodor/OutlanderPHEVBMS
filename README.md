@@ -46,13 +46,12 @@ immediately, and falling below it clears 100% immediately. Below full, the
 15-second median and upward-slew filter remain. This gauge does not measure
 stored energy or establish usable capacity.
 
-With 80 selected cells, the 3.20/4.20-V design endpoints advertise 256/336 V.
+With 104 selected cells, the 3.20/4.20 V design endpoints advertise 332.8/436.8 V.
 The normal charge taper stopped at **4.140 V in the 27 October 2026 readback**;
 the persisted setting, not an old example/default, is authoritative. Charging can stop before this
 gauge reaches 100%. Emergency protection independently trips at >=4200 mV.
 A 1-mV display increment is not proof of 1-mV measurement accuracy.
-The current masks select ten CMUs across both buses; an additional observed,
-unselected module is excluded from pack statistics and protection.
+On 28 November the masks selected thirteen CMUs across both buses (A `0x2D4`, B `0x3DB`). Only selected modules contribute to pack statistics and protection. [Installed system and commissioning status](https://github.com/wodor/PowerWall/blob/master/docs/09-live-integration-status.md)
 
 Dated deployment, readback and rollback evidence is retained in the
 [historical SOC record](historical/2026-10-13-highest-cell-soc.md). It does not
@@ -167,6 +166,12 @@ curl -X POST http://outlander-bms.local/api/config \
 `GET /api/summary` reports both the persisted curve and the live charge and
 discharge limits. Invalid, reversed, out-of-range, or partial curves are
 rejected without changing the active settings.
+
+In **Pack**, **Clear TOP_TAIL** restores the configured charge taper when the
+selected CMU data and protection state are healthy and the highest cell is
+below the configured charge stop. The charge limit may increase immediately.
+The dashboard also shows the threshold and continuous dwell for automatic
+release in `TOP_HOLD` and `TOP_TAIL`.
 
 Home Assistant MQTT Discovery also creates ten configuration `number` entities
 on the Outlander BMS device, one for each taper voltage/current parameter, plus
